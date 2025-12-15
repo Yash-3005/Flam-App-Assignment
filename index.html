@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Interactive Bézier Physics</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #111;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            color: #eee;
+            touch-action: none; /* Prevent scrolling on mobile */
+        }
+        canvas {
+            display: block;
+        }
+        #ui-layer {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            pointer-events: none;
+        }
+        h1 {
+            margin: 0;
+            font-size: 1.2rem;
+            text-transform: uppercase;
+            letter-spacing: 2px;
+            color: #00d2ff;
+            text-shadow: 0 0 10px rgba(0, 210, 255, 0.5);
+        }
+        p {
+            font-size: 0.8rem;
+            color: #aaa;
+            max-width: 300px;
+            margin-top: 5px;
+        }
+        .controls {
+            margin-top: 10px;
+            pointer-events: auto;
+        }
+        button {
+            background: rgba(0, 210, 255, 0.2);
+            border: 1px solid #00d2ff;
+            color: #00d2ff;
+            padding: 8px 16px;
+            cursor: pointer;
+            font-size: 0.8rem;
+            transition: all 0.3s;
+            text-transform: uppercase;
+        }
+        button:hover {
+            background: #00d2ff;
+            color: #111;
+        }
+        .stats {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            font-family: monospace;
+            font-size: 12px;
+            color: #666;
+        }
+    </style>
+</head>
+<body>
+
+<div id="ui-layer">
+    <h1>Bézier Physics</h1>
+    <p>Move mouse or tilt device to influence the rope.<br>Click/Touch to drag physics targets.</p>
+    <div class="controls">
+        <button id="sensor-btn" style="display:none;">Enable Sensors (iOS)</button>
+    </div>
+</div>
+<div class="stats" id="stats">FPS: 60 | t-step: 0.01</div>
+
+<canvas id="canvas"></canvas>
+
+<script>
+/**
+ * 1. MATH UTILITIES
+ * Manual implementation of Vector operations to avoid libraries.
+ */
+class Vec2 {
+    constructor(x, y) {
+        this.x = x || 0;
+        this.y = y || 0;
+    }
+
+    add(v) { return new Vec2(this.x + v.x, this.y + v.y); }
+    sub(v) { return new Vec2(this.x - v.x, this.y - v.y); }
+    mult(s) { return new Vec2(this.x * s, this.y * s); }
+    mag() { return Math.sqrt(this.x * this.x + this.y * this.y); }
+    
+    normalize() {
+        const m = this.mag();
+        if (m === 0) return new Vec2(0, 0);
+        return new Vec2(this.x / m, this.y / m);
+    }
+
+    dist(v) {
+        return Math.sqrt(Math.pow(this.x - v.x, 2) + Math.pow(this.y - v.y, 2));
+    }
+}
+
+/**
+ * 2. PHYSICS ENGINE
+ * Spring-Damping model for control points.
+ * acceleration = -k * (position - target) - damping * velocity
+ */
+class PhysicsPoint {
+    constructor(x, y) {
+        this.pos = new Vec2(x, y);
+        this.vel = new Vec2(0, 0);
+        this.acc = new Vec2(0, 0);
+        this.target = new Vec2(x, y); // The resting point (influenced by input)
+        
+        // Physics constants
+        this.k = 0.08;      // Spring stiffness
+        this.damping = 0.88; // Friction/Air resistance
+        this.mass = 1.0;
+    }
+
+    update() {
+        // F = -kx (Spring Force)
+        const diff = this.pos.sub(this.target);
+        const springForce = diff.mult(-this.k);
+
+        // F_damping = -c * v
+        const dampingForce = this.vel.mult(-this.damping);
+
+        // F_total = F_spring + F_damping
+        const totalForce = springForce.add(dampingForce);
+
+        // a = F / m
+        this.acc = totalForce.mult(1 / this.mass);
+
+        // Euler integration
+        this.vel = this.vel.add(this.acc);
+        this.pos = this.pos.add(this.vel);
+    }
+
+    setTarget(x, y) {
+        this.target.x = x;
+        this.target.y = y;
+    }
+}
+
+/**
+ * 3. APPLICATION STATE
+ */
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const stats = document.getElementById('stats');
+
+let width, height;
+let p0, p3; // Fixed endpoints
+let cp1, cp2; // Dynamic Physics Points (Control Points 1 & 2)
+let mousePos = new Vec2(0, 0);
+let inputOffset = new Vec2(0, 0); // Offset from center (mouse or gyro)
+let isInteracting = false;
+
+// Configuration
+const T_STEP = 0.02; // Sample rate for curve drawing
+const TANGENT_INTERVAL = 0.1; // Draw tangent every 0.1t
+
+/**
+ * 4. INITIALIZATION
+ */
+function init() {
+    resize();
+    window.addEventListener('resize', resize);
+    
+    // Setup points based on screen size
+    const cy = height / 2;
+    p0 = new Vec2(width * 0.1, cy);
+    p3 = new Vec2(width * 0.9, cy);
+    
+    // Initialize physics points at 1/3 and 2/3
+    cp1 = new PhysicsPoint(width * 0.33, cy);
+    cp2 = new PhysicsPoint(width * 0.66, cy);
+
+    // Initial mouse pos at center
+    mousePos = new Vec2(width/2, height/2);
+
+    requestAnimationFrame(loop);
+}
+
+function resize() {
+    width = window.innerWidth;
+    height = window.innerHeight;
+    canvas.width = width;
+    canvas.height = height;
+    
+    // Re-center endpoints on resize
+    if(p0 && p3) {
+        p0 = new Vec2(width * 0.1, height / 2);
+        p3 = new Vec2(width * 0.9, height / 2);
+    }
+}
+
+/**
+ * 5. BÉZIER MATH LOGIC (Manual Implementation)
+ */
+
+// B(t) = (1-t)³P₀ + 3(1-t)²tP₁ + 3(1−t)t²P₂ + t³P₃
+function getBezierPoint(t, p0, p1, p2, p3) {
+    const it = 1 - t; // inverse t
+    const it2 = it * it;
+    const it3 = it * it * it;
+    const t2 = t * t;
+    const t3 = t * t * t;
+
+    const x = (it3 * p0.x) + 
+              (3 * it2 * t * p1.x) + 
+              (3 * it * t2 * p2.x) + 
+              (t3 * p3.x);
+              
+    const y = (it3 * p0.y) + 
+              (3 * it2 * t * p1.y) + 
+              (3 * it * t2 * p2.y) + 
+              (t3 * p3.y);
+
+    return new Vec2(x, y);
+}
+
+// B'(t) = 3(1-t)²(P₁-P₀) + 6(1-t)t(P₂-P₁) + 3t²(P₃-P₂)
+function getBezierTangent(t, p0, p1, p2, p3) {
+    const it = 1 - t;
+    const it2 = it * it;
+    const t2 = t * t;
+
+    // Term 1: 3(1-t)² * (P1 - P0)
+    const term1 = p1.sub(p0).mult(3 * it2);
+    
+    // Term 2: 6(1-t)t * (P2 - P1)
+    const term2 = p2.sub(p1).mult(6 * it * t);
+    
+    // Term 3: 3t² * (P3 - P2)
+    const term3 = p3.sub(p2).mult(3 * t2);
+
+    // Sum
+    return term1.add(term2).add(term3).normalize();
+}
+
+/**
+ * 6. INPUT HANDLING
+ */
+// Mouse / Touch
+window.addEventListener('mousemove', e => handleInput(e.clientX, e.clientY));
+window.addEventListener('touchmove', e => {
+    e.preventDefault();
+    handleInput(e.touches[0].clientX, e.touches[0].clientY);
+}, {passive: false});
+
+window.addEventListener('mousedown', () => isInteracting = true);
+window.addEventListener('mouseup', () => isInteracting = false);
+window.addEventListener('touchstart', () => isInteracting = true);
+window.addEventListener('touchend', () => isInteracting = false);
+
+function handleInput(x, y) {
+    mousePos.x = x;
+    mousePos.y = y;
+    
+    // Calculate offset from center for "Global Influence"
+    inputOffset.x = x - width / 2;
+    inputOffset.y = y - height / 2;
+}
+
+// Gyroscope
+const sensorBtn = document.getElementById('sensor-btn');
+// Show button only if on a device that might support it (rough check)
+if (window.DeviceOrientationEvent && typeof window.DeviceOrientationEvent.requestPermission === 'function') {
+    sensorBtn.style.display = 'inline-block';
+} else if (window.DeviceOrientationEvent) {
+    // Android/Non-permission devices
+    window.addEventListener('deviceorientation', handleOrientation);
+}
+
+sensorBtn.addEventListener('click', () => {
+    if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+        DeviceOrientationEvent.requestPermission()
+            .then(response => {
+                if (response === 'granted') {
+                    window.addEventListener('deviceorientation', handleOrientation);
+                    sensorBtn.style.display = 'none';
+                }
+            })
+            .catch(console.error);
+    }
+});
+
+function handleOrientation(event) {
+    // Beta: front-to-back tilt [-180, 180]
+    // Gamma: left-to-right tilt [-90, 90]
+    
+    const tiltX = event.gamma || 0; 
+    const tiltY = event.beta || 0;
+
+    // Amplify tilt to pixel offset
+    inputOffset.x = tiltX * 10; 
+    inputOffset.y = (tiltY - 45) * 10; // -45 assumes holding phone at 45deg is 'neutral'
+}
+
+/**
+ * 7. UPDATE & RENDER LOOP
+ */
+let lastTime = 0;
+
+function loop(timestamp) {
+    const dt = timestamp - lastTime;
+    lastTime = timestamp;
+
+    // --- Update Physics Targets ---
+    // Base rest positions
+    const baseTarget1 = new Vec2(width * 0.33, height / 2);
+    const baseTarget2 = new Vec2(width * 0.66, height / 2);
+
+    // Apply Input Influence
+    // If user is clicking/touching, the mouse acts as a strong magnet
+    // Otherwise, it acts as a weak "wind" or tilt
+    
+    let influence1, influence2;
+
+    if (isInteracting) {
+        // Direct manipulation feel
+        cp1.setTarget(mousePos.x - 100, mousePos.y);
+        cp2.setTarget(mousePos.x + 100, mousePos.y);
+        
+        // Increase spring stiffness for snappy response
+        cp1.k = 0.2; 
+        cp2.k = 0.2;
+    } else {
+        // Floating/Rope feel
+        // Map input offset (mouse or gyro) to targets
+        const shiftX = inputOffset.x * 0.8;
+        const shiftY = inputOffset.y * 0.8;
+
+        cp1.setTarget(baseTarget1.x + shiftX, baseTarget1.y + shiftY);
+        cp2.setTarget(baseTarget2.x + shiftX, baseTarget2.y + shiftY);
+        
+        // Looser spring
+        cp1.k = 0.05;
+        cp2.k = 0.05;
+    }
+
+    cp1.update();
+    cp2.update();
+
+    // --- Render ---
+    ctx.fillStyle = '#111';
+    ctx.fillRect(0, 0, width, height);
+
+    // Grid (Visual Flair)
+    drawGrid();
+
+    // 1. Draw Handles (Control Lines)
+    ctx.beginPath();
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 5]);
+    ctx.moveTo(p0.x, p0.y);
+    ctx.lineTo(cp1.pos.x, cp1.pos.y);
+    ctx.stroke();
+    
+    ctx.beginPath();
+    ctx.moveTo(p3.x, p3.y);
+    ctx.lineTo(cp2.pos.x, cp2.pos.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 2. Draw Bézier Curve
+    ctx.beginPath();
+    ctx.strokeStyle = '#00d2ff';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    
+    // Move to start
+    ctx.moveTo(p0.x, p0.y);
+
+    // Sample points
+    for (let t = 0; t <= 1.0; t += T_STEP) {
+        const point = getBezierPoint(t, p0, cp1.pos, cp2.pos, p3);
+        ctx.lineTo(point.x, point.y);
+    }
+    // Ensure we hit the exact end point
+    ctx.lineTo(p3.x, p3.y);
+    ctx.stroke();
+
+    // 3. Draw Tangents
+    ctx.lineWidth = 2;
+    for (let t = 0.1; t < 1.0; t += TANGENT_INTERVAL) {
+        const point = getBezierPoint(t, p0, cp1.pos, cp2.pos, p3);
+        const tanDir = getBezierTangent(t, p0, cp1.pos, cp2.pos, p3);
+        
+        // Draw tangent line (Length 40px)
+        const lineStart = point.sub(tanDir.mult(20));
+        const lineEnd = point.add(tanDir.mult(20));
+
+        ctx.beginPath();
+        ctx.strokeStyle = '#ff0055'; // Pink for tangents
+        ctx.moveTo(lineStart.x, lineStart.y);
+        ctx.lineTo(lineEnd.x, lineEnd.y);
+        ctx.stroke();
+
+        // Draw small dot at anchor
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        ctx.arc(point.x, point.y, 2, 0, Math.PI * 2);
+        ctx.fill();
+    }
+
+    // 4. Draw Control Points
+    drawPoint(p0, '#666', 5); // Fixed
+    drawPoint(p3, '#666', 5); // Fixed
+    drawPoint(cp1.pos, '#00d2ff', 8); // Dynamic
+    drawPoint(cp2.pos, '#00d2ff', 8); // Dynamic
+
+    requestAnimationFrame(loop);
+}
+
+function drawPoint(vec, color, size) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(vec.x, vec.y, size, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // Glow effect
+    ctx.shadowBlur = 10;
+    ctx.shadowColor = color;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+}
+
+function drawGrid() {
+    ctx.strokeStyle = '#222';
+    ctx.lineWidth = 1;
+    const step = 50;
+    
+    ctx.beginPath();
+    for (let x = 0; x < width; x += step) {
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, height);
+    }
+    for (let y = 0; y < height; y += step) {
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+    }
+    ctx.stroke();
+}
+
+// Start
+init();
+
+</script>
+</body>
+</html>
